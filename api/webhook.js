@@ -1,0 +1,227 @@
+import { GoogleGenAI } from '@google/genai';
+import { google } from 'googleapis';
+
+const CATEGORIES = [
+  'Ăn uống',
+  'Di chuyển',
+  'Nhà cửa',
+  'Hóa đơn',
+  'Mua sắm',
+  'Sức khỏe',
+  'Giải trí',
+  'Giáo dục',
+  'Lương',
+  'Thưởng',
+  'Đầu tư',
+  'Khác',
+];
+
+const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+
+function getSheetsClient() {
+  const auth = new google.auth.JWT({
+    email: process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL,
+    key: process.env.GOOGLE_PRIVATE_KEY?.replace(/\\n/g, '\n'),
+    scopes: ['https://www.googleapis.com/auth/spreadsheets'],
+  });
+  return google.sheets({ version: 'v4', auth });
+}
+
+async function sendTelegram(chatId, text) {
+  await fetch(`https://api.telegram.org/bot${process.env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      chat_id: chatId,
+      text,
+      parse_mode: 'HTML',
+    }),
+  });
+}
+
+function getTodayVN() {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Ho_Chi_Minh',
+  }).format(new Date()); // YYYY-MM-DD
+}
+
+async function parseMessageWithGemini(text) {
+  const today = getTodayVN();
+  const model = process.env.GEMINI_MODEL || 'gemini-4-hydrogen';
+
+  const response = await ai.models.generateContent({
+    model,
+    contents: text,
+    config: {
+      systemInstruction: `Bạn là trợ lý bóc tách giao dịch tài chính cá nhân từ tin nhắn tiếng Việt tự nhiên.
+Ngày hiện tại (múi giờ Việt Nam): ${today}.
+
+Quy tắc:
+1. Một tin nhắn có thể chứa nhiều giao dịch; tách thành từng phần tử trong mảng "transactions".
+2. Nếu tin nhắn không có thông tin thu/chi, trả về mảng "transactions" rỗng.
+3. Hiểu tiếng lóng tiền Việt: "50k" = 50000, "1tr5" / "1.5 củ" = 1500000, "2 xị" = 200000.
+4. "date" định dạng YYYY-MM-DD. Tự quy đổi thời gian tương đối ("hôm qua", "tối thứ 6") dựa trên ngày hiện tại ${today}. Nếu không nói ngày, lấy ${today}.
+5. "type" chỉ nhận "Cash In" (thu nhập, lương, thưởng, được trả nợ, bán đồ) hoặc "Cash Out" (chi tiêu, mua sắm, trả tiền).
+6. "category" PHẢI chọn chính xác 1 giá trị trong danh sách: ${CATEGORIES.join(', ')}.
+7. "account": nguồn tiền nếu có nhắc (Momo, Techcombank, Thẻ tín dụng, Tiền mặt...). Nếu không nhắc, ghi "Tiền mặt".
+8. "note": mô tả ngắn gọn nội dung giao dịch.`,
+      responseMimeType: 'application/json',
+      responseJsonSchema: {
+        type: 'object',
+        properties: {
+          transactions: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                date: { type: 'string' },
+                type: { type: 'string', enum: ['Cash In', 'Cash Out'] },
+                category: { type: 'string', enum: CATEGORIES },
+                amount: { type: 'number' },
+                account: { type: 'string' },
+                note: { type: 'string' },
+              },
+              required: ['date', 'type', 'category', 'amount', 'account', 'note'],
+            },
+          },
+        },
+        required: ['transactions'],
+      },
+    },
+  });
+
+  return JSON.parse(response.text);
+}
+
+async function handleUndo(sheets, spreadsheetId) {
+  const res = await sheets.spreadsheets.values.get({
+    spreadsheetId,
+    range: 'Transactions!A:J',
+  });
+  const rows = res.data.values || [];
+  if (rows.length <= 1) {
+    return '⚠️ Chưa có giao dịch nào để hoàn tác.';
+  }
+
+  const lastRowIndex = rows.length; // 1-based
+  const lastRow = rows[rows.length - 1];
+
+  const meta = await sheets.spreadsheets.get({ spreadsheetId });
+  const txSheet = meta.data.sheets.find((s) => s.properties.title === 'Transactions');
+  if (!txSheet) throw new Error('Không tìm thấy tab Transactions');
+
+  await sheets.spreadsheets.batchUpdate({
+    spreadsheetId,
+    requestBody: {
+      requests: [
+        {
+          deleteDimension: {
+            range: {
+              sheetId: txSheet.properties.sheetId,
+              dimension: 'ROWS',
+              startIndex: lastRowIndex - 1,
+              endIndex: lastRowIndex,
+            },
+          },
+        },
+      ],
+    },
+  });
+
+  const amountFmt = Number(lastRow[6] || 0).toLocaleString('vi-VN');
+  return `↩️ Đã xóa dòng gần nhất:\n<b>${lastRow[4]}</b> | ${amountFmt}đ | ${lastRow[5]} | ${lastRow[8]}`;
+}
+
+export default async function handler(req, res) {
+  if (req.method !== 'POST') {
+    return res.status(200).send('Expense Bot Webhook is running.');
+  }
+
+  // Xác thực request đến từ Telegram
+  const secret = process.env.TELEGRAM_WEBHOOK_SECRET;
+  if (secret && req.headers['x-telegram-bot-api-secret-token'] !== secret) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+
+  const message = req.body?.message;
+  const chatId = message?.chat?.id;
+  const text = message?.text?.trim();
+
+  if (!chatId || !text) {
+    return res.status(200).json({ ok: true });
+  }
+
+  // Chỉ cho phép chính bạn sử dụng bot
+  if (process.env.TELEGRAM_ALLOWED_CHAT_ID && String(chatId) !== String(process.env.TELEGRAM_ALLOWED_CHAT_ID)) {
+    return res.status(200).json({ ok: true });
+  }
+
+  try {
+    if (text === '/start') {
+      await sendTelegram(
+        chatId,
+        '👋 Nhắn tin chi tiêu tự nhiên (VD: <i>"sáng phở 55k momo, trưa đổ xăng 80k"</i>).\nGõ /undo để xóa dòng vừa ghi gần nhất.'
+      );
+      return res.status(200).json({ ok: true });
+    }
+
+    const sheets = getSheetsClient();
+    const spreadsheetId = process.env.GOOGLE_SHEET_ID;
+
+    if (text === '/undo') {
+      const msg = await handleUndo(sheets, spreadsheetId);
+      await sendTelegram(chatId, msg);
+      return res.status(200).json({ ok: true });
+    }
+
+    const { transactions = [] } = await parseMessageWithGemini(text);
+
+    if (transactions.length === 0) {
+      await sendTelegram(
+        chatId,
+        '🤔 Chưa thấy khoản thu/chi nào trong tin nhắn này. Thử nhắn kiểu: <i>"ăn trưa 45k"</i> hoặc <i>"nhận lương 15tr"</i>.'
+      );
+      return res.status(200).json({ ok: true });
+    }
+
+    const nowStamp = Date.now().toString().slice(-6);
+    const rowsToAppend = transactions.map((tx, idx) => {
+      const [year, month] = tx.date.split('-').map(Number);
+      const txId = `${tx.date.replace(/-/g, '')}-${nowStamp}${idx}`;
+      return [
+        txId,
+        tx.date,
+        year,
+        month,
+        tx.type,
+        tx.category,
+        Math.abs(Number(tx.amount)),
+        tx.account,
+        tx.note,
+        text,
+      ];
+    });
+
+    await sheets.spreadsheets.values.append({
+      spreadsheetId,
+      range: 'Transactions!A:J',
+      valueInputOption: 'USER_ENTERED',
+      insertDataOption: 'INSERT_ROWS',
+      requestBody: { values: rowsToAppend },
+    });
+
+    const lines = transactions.map((tx) => {
+      const icon = tx.type === 'Cash In' ? '🟢 +' : '🔴 -';
+      const amt = Math.abs(Number(tx.amount)).toLocaleString('vi-VN');
+      return `${icon}<b>${amt}đ</b> | ${tx.category} (${tx.account})\n   📝 ${tx.note} • ${tx.date}`;
+    });
+
+    await sendTelegram(chatId, `✅ <b>Đã ghi ${transactions.length} giao dịch:</b>\n\n${lines.join('\n\n')}`);
+  } catch (err) {
+    console.error('Webhook error:', err);
+    await sendTelegram(chatId, `❌ Có lỗi xảy ra: <code>${err.message}</code>`);
+  }
+
+  // Luôn trả 200 để Telegram không gửi lặp lại tin nhắn bị lỗi
+  return res.status(200).json({ ok: true });
+}

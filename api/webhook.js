@@ -97,6 +97,7 @@ async function handleUndo(sheets, spreadsheetId) {
   const res = await sheets.spreadsheets.values.get({
     spreadsheetId,
     range: 'Transactions!A:J',
+    valueRenderOption: 'UNFORMATTED_VALUE',
   });
   const rows = res.data.values || [];
   if (rows.length <= 1) {
@@ -128,8 +129,13 @@ async function handleUndo(sheets, spreadsheetId) {
     },
   });
 
-  const amountFmt = Number(lastRow[6] || 0).toLocaleString('vi-VN');
-  return `↩️ Đã xóa dòng gần nhất:\n<b>${lastRow[4]}</b> | ${amountFmt}đ | ${lastRow[5]} | ${lastRow[8]}`;
+  const rawAmount = lastRow[6];
+  const parsedAmount = Number(rawAmount);
+  const amountFmt =
+    rawAmount !== '' && rawAmount != null && Number.isFinite(parsedAmount)
+      ? `${parsedAmount.toLocaleString('vi-VN')}đ`
+      : String(rawAmount || '0đ');
+  return `↩️ Đã xóa dòng gần nhất:\n<b>${lastRow[4] ?? ''}</b> | ${amountFmt} | ${lastRow[5] ?? ''} | ${lastRow[8] ?? ''}`;
 }
 
 export default async function handler(req, res) {

@@ -93,6 +93,46 @@ Quy tắc:
   return JSON.parse(response.text);
 }
 
+async function handleBalance(sheets, spreadsheetId) {
+  const res = await sheets.spreadsheets.values.get({
+    spreadsheetId,
+    range: 'Transactions!A:J',
+    valueRenderOption: 'UNFORMATTED_VALUE',
+  });
+  const rows = res.data.values || [];
+
+  let totalIn = 0;
+  let totalOut = 0;
+
+  for (let i = 1; i < rows.length; i++) {
+    const row = rows[i];
+    const type = row[4];
+    const amount = Number(row[6]);
+    if (!Number.isFinite(amount)) continue;
+
+    if (type === 'Cash In') {
+      totalIn += Math.abs(amount);
+    } else if (type === 'Cash Out') {
+      totalOut += Math.abs(amount);
+    }
+  }
+
+  const balance = totalIn - totalOut;
+  const isNegative = balance < 0;
+  const icon = isNegative ? '🔴 -' : '🟢 +';
+  const balanceFmt = Math.abs(balance).toLocaleString('vi-VN');
+  const inFmt = totalIn.toLocaleString('vi-VN');
+  const outFmt = totalOut.toLocaleString('vi-VN');
+
+  return [
+    '💰 <b>Số tiền còn lại:</b>',
+    `${icon}<b>${balanceFmt}đ</b>`,
+    '',
+    `📥 Tổng thu: ${inFmt}đ`,
+    `📤 Tổng chi: ${outFmt}đ`,
+  ].join('\n');
+}
+
 async function handleUndo(sheets, spreadsheetId) {
   const res = await sheets.spreadsheets.values.get({
     spreadsheetId,
@@ -163,10 +203,14 @@ export default async function handler(req, res) {
   }
 
   try {
-    if (text === '/start') {
+    const cmd = text.split(/\s+/)[0].split('@')[0].toLowerCase();
+
+    if (cmd === '/start') {
       await sendTelegram(
         chatId,
-        '👋 Nhắn tin chi tiêu tự nhiên (VD: <i>"sáng phở 55k momo, trưa đổ xăng 80k"</i>).\nGõ /undo để xóa dòng vừa ghi gần nhất.'
+        '👋 Nhắn tin chi tiêu tự nhiên (VD: <i>"sáng phở 55k momo, trưa đổ xăng 80k"</i>).\n' +
+          'Gõ /balance (hoặc /sodu) để xem số tiền còn lại.\n' +
+          'Gõ /undo để xóa dòng vừa ghi gần nhất.'
       );
       return res.status(200).json({ ok: true });
     }
@@ -174,7 +218,13 @@ export default async function handler(req, res) {
     const sheets = getSheetsClient();
     const spreadsheetId = process.env.GOOGLE_SHEET_ID;
 
-    if (text === '/undo') {
+    if (cmd === '/balance' || cmd === '/sodu') {
+      const msg = await handleBalance(sheets, spreadsheetId);
+      await sendTelegram(chatId, msg);
+      return res.status(200).json({ ok: true });
+    }
+
+    if (cmd === '/undo') {
       const msg = await handleUndo(sheets, spreadsheetId);
       await sendTelegram(chatId, msg);
       return res.status(200).json({ ok: true });

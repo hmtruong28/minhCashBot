@@ -18,10 +18,17 @@ const CATEGORIES = [
   'Khác',
 ];
 
-const GEMINI_TIMEOUT_MS = 25_000;
+const GEMINI_TIMEOUT_MS = 15_000;
+const GEMINI_TOTAL_BUDGET_MS = 38_000;
 const SHEETS_TIMEOUT_MS = 15_000;
 const TELEGRAM_TIMEOUT_MS = 10_000;
 const UPDATE_DEDUP_TTL_MS = 10 * 60 * 1000;
+
+const DEFAULT_GEMINI_MODELS = [
+  'gemini-4-hydrogen',
+  'gemini-3.5-flash-lite',
+  'gemini-flash-latest',
+];
 
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
@@ -30,6 +37,7 @@ const ai = new GoogleGenAI({
 
 const seenUpdates = new Map(); // updateKey -> timestamp
 const sheetIdCache = new Map(); // spreadsheetId -> Transactions sheetId
+const modelCooldownUntil = new Map(); // model -> timestamp (ms)
 
 function getUpdateKey(body, chatId, message) {
   if (body?.update_id != null) return `u${body.update_id}`;
@@ -142,15 +150,92 @@ function getTodayVN() {
   }).format(new Date()); // YYYY-MM-DD
 }
 
+function getConfiguredGeminiModels() {
+  if (process.env.GEMINI_MODELS) {
+    const list = process.env.GEMINI_MODELS.split(',')
+      .map((m) => m.trim())
+      .filter(Boolean);
+    if (list.length > 0) return [...new Set(list)];
+  }
+
+  const primary = process.env.GEMINI_MODEL?.trim();
+  const fallbacks = (process.env.GEMINI_FALLBACK_MODELS || '')
+    .split(',')
+    .map((m) => m.trim())
+    .filter(Boolean);
+
+  return [...new Set([...(primary ? [primary] : []), ...fallbacks, ...DEFAULT_GEMINI_MODELS])];
+}
+
+function getOrderedGeminiModels() {
+  const now = Date.now();
+  const configured = getConfiguredGeminiModels();
+  const ready = [];
+  const cooling = [];
+
+  for (const model of configured) {
+    const until = modelCooldownUntil.get(model) || 0;
+    if (until <= now) {
+      modelCooldownUntil.delete(model);
+      ready.push(model);
+    } else {
+      cooling.push({ model, until });
+    }
+  }
+
+  // Ưu tiên model sẵn sàng trước; nếu tất cả đều đang cooldown thì thử model sắp hết cooldown nhất
+  cooling.sort((a, b) => a.until - b.until);
+  return [...ready, ...cooling.map((c) => c.model)];
+}
+
+function getGeminiErrorStatus(err) {
+  const status = Number(err?.status ?? err?.statusCode ?? err?.error?.code);
+  if (Number.isInteger(status) && status >= 400) return status;
+
+  const msg = String(err?.message || '');
+  const match = msg.match(/\b(404|429|500|502|503|504)\b/);
+  return match ? Number(match[1]) : null;
+}
+
+function getSwitchCooldownMs(err) {
+  const status = getGeminiErrorStatus(err);
+  const msg = String(err?.message || '');
+
+  // Quota / Rate limit (429) -> cooldown 3 phút
+  if (status === 429 || /RESOURCE_EXHAUSTED|quota|rate.?limit/i.test(msg)) {
+    return 3 * 60 * 1000;
+  }
+
+  // Quá tải / lỗi server tạm thời / timeout (500, 502, 503, 504) -> cooldown 1 phút
+  if (
+    status === 500 ||
+    status === 502 ||
+    status === 503 ||
+    status === 504 ||
+    err?.name === 'AbortError' ||
+    err?.code === 'ETIMEDOUT' ||
+    err?.code === 'ECONNABORTED' ||
+    /UNAVAILABLE|DEADLINE_EXCEEDED|high demand|overloaded|timeout|aborted/i.test(msg)
+  ) {
+    return 60 * 1000;
+  }
+
+  // Model không tồn tại / đã bị gỡ (404) -> cooldown 30 phút
+  if (status === 404 || /NOT_FOUND|not found for API version/i.test(msg)) {
+    return 30 * 60 * 1000;
+  }
+
+  // Các lỗi không do giới hạn (401/403 sai API key, 400 payload lỗi...) -> không switch
+  return 0;
+}
+
 async function parseMessageWithGemini(text) {
   const today = getTodayVN();
-  const model = process.env.GEMINI_MODEL || 'gemini-4-hydrogen';
+  const models = getOrderedGeminiModels();
+  const startedAt = Date.now();
 
-  const response = await ai.models.generateContent({
-    model,
-    contents: text,
-    config: {
-      systemInstruction: `Bạn là trợ lý bóc tách giao dịch tài chính cá nhân từ tin nhắn tiếng Việt tự nhiên.
+  const config = {
+    systemInstruction: `Bạn là trợ lý bóc tách giao dịch tài chính cá nhân từ tin nhắn tiếng Việt tự nhiên.
 Ngày hiện tại (múi giờ Việt Nam): ${today}.
 
 Quy tắc:
@@ -162,32 +247,64 @@ Quy tắc:
 6. "category" PHẢI chọn chính xác 1 giá trị trong danh sách: ${CATEGORIES.join(', ')}.
 7. "account": nguồn tiền nếu có nhắc (Momo, Techcombank, Thẻ tín dụng, Tiền mặt...). Nếu không nhắc, ghi "Tiền mặt".
 8. "note": mô tả ngắn gọn nội dung giao dịch.`,
-      responseMimeType: 'application/json',
-      responseJsonSchema: {
-        type: 'object',
-        properties: {
-          transactions: {
-            type: 'array',
-            items: {
-              type: 'object',
-              properties: {
-                date: { type: 'string' },
-                type: { type: 'string', enum: ['Cash In', 'Cash Out'] },
-                category: { type: 'string', enum: CATEGORIES },
-                amount: { type: 'number' },
-                account: { type: 'string' },
-                note: { type: 'string' },
-              },
-              required: ['date', 'type', 'category', 'amount', 'account', 'note'],
+    responseMimeType: 'application/json',
+    responseJsonSchema: {
+      type: 'object',
+      properties: {
+        transactions: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              date: { type: 'string' },
+              type: { type: 'string', enum: ['Cash In', 'Cash Out'] },
+              category: { type: 'string', enum: CATEGORIES },
+              amount: { type: 'number' },
+              account: { type: 'string' },
+              note: { type: 'string' },
             },
+            required: ['date', 'type', 'category', 'amount', 'account', 'note'],
           },
         },
-        required: ['transactions'],
       },
+      required: ['transactions'],
     },
-  });
+  };
 
-  return JSON.parse(response.text);
+  let lastErr = null;
+
+  for (let i = 0; i < models.length; i++) {
+    const model = models[i];
+    if (i > 0 && Date.now() - startedAt >= GEMINI_TOTAL_BUDGET_MS) {
+      console.warn(`Gemini total budget (${GEMINI_TOTAL_BUDGET_MS}ms) reached; stop switching.`);
+      break;
+    }
+
+    try {
+      const response = await ai.models.generateContent({
+        model,
+        contents: text,
+        config,
+      });
+      if (i > 0) {
+        console.info(`Gemini succeeded with fallback model "${model}".`);
+      }
+      return JSON.parse(response.text);
+    } catch (err) {
+      lastErr = err;
+      const cooldownMs = getSwitchCooldownMs(err);
+      if (cooldownMs <= 0) {
+        throw err;
+      }
+
+      modelCooldownUntil.set(model, Date.now() + cooldownMs);
+      console.warn(
+        `Gemini model "${model}" failed (${err?.message || err}); cooldown ${Math.round(cooldownMs / 1000)}s and switching.`
+      );
+    }
+  }
+
+  throw lastErr;
 }
 
 function escapeHtml(str) {
@@ -703,14 +820,27 @@ async function processMessage({ chatId, text, updateKey }) {
     ]);
   } catch (err) {
     console.error('Webhook error:', err);
-    const isTimeout =
+    const status = getGeminiErrorStatus(err);
+    const msg = String(err?.message || '');
+    const isRateLimit = status === 429 || /RESOURCE_EXHAUSTED|quota|rate.?limit/i.test(msg);
+    const isOverloadOrTimeout =
+      status === 503 ||
+      status === 504 ||
       err?.name === 'AbortError' ||
       err?.code === 'ETIMEDOUT' ||
       err?.code === 'ECONNABORTED' ||
-      /timeout|aborted/i.test(err?.message || '');
-    const errorMsg = isTimeout
-      ? '⏱️ Xử lý quá lâu (timeout). Bạn vui lòng gửi lại tin nhắn này nhé.'
-      : `❌ Có lỗi xảy ra: <code>${escapeHtml(err?.message || String(err))}</code>`;
+      /UNAVAILABLE|DEADLINE_EXCEEDED|high demand|overloaded|timeout|aborted/i.test(msg);
+
+    let errorMsg;
+    if (isRateLimit) {
+      errorMsg = '⚠️ Các model AI hiện đang chạm giới hạn (429). Bạn vui lòng thử lại sau ít phút nhé.';
+    } else if (isOverloadOrTimeout) {
+      errorMsg =
+        '⏱️ Hệ thống AI đang quá tải hoặc phản hồi quá lâu (503/504). Bạn vui lòng gửi lại tin nhắn sau vài giây nhé.';
+    } else {
+      errorMsg = `❌ Có lỗi xảy ra: <code>${escapeHtml(msg || String(err))}</code>`;
+    }
+
     await replyOrEditTelegram(chatId, statusMsgId, errorMsg).catch((tgErr) => {
       console.error('Send Telegram error failed:', tgErr);
     });

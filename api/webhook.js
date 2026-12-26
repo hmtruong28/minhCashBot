@@ -133,6 +133,112 @@ async function handleBalance(sheets, spreadsheetId) {
   ].join('\n');
 }
 
+async function formatTransactionRows(sheets, spreadsheetId, updatedRange) {
+  const match = updatedRange?.match(/![A-Z]+(\d+)(?::[A-Z]+(\d+))?/);
+  if (!match) return;
+
+  const startRowIndex = Number(match[1]) - 1;
+  const endRowIndex = Number(match[2] ?? match[1]);
+
+  const meta = await sheets.spreadsheets.get({
+    spreadsheetId,
+    fields: 'sheets.properties(sheetId,title)',
+  });
+  const txSheet = meta.data.sheets?.find((s) => s.properties.title === 'Transactions');
+  if (!txSheet) return;
+
+  const sheetId = txSheet.properties.sheetId;
+  const borderStyle = {
+    style: 'SOLID',
+    color: { red: 0.88, green: 0.88, blue: 0.88 },
+  };
+
+  await sheets.spreadsheets.batchUpdate({
+    spreadsheetId,
+    requestBody: {
+      requests: [
+        // 1. Nền trắng, chữ thường, viền chuẩn cho cả 10 cột A:J (không đè Data Validation)
+        {
+          repeatCell: {
+            range: { sheetId, startRowIndex, endRowIndex, startColumnIndex: 0, endColumnIndex: 10 },
+            cell: {
+              userEnteredFormat: {
+                backgroundColor: { red: 1, green: 1, blue: 1 },
+                textFormat: {
+                  bold: false,
+                  italic: false,
+                  fontSize: 10,
+                  fontFamily: 'Arial',
+                  foregroundColor: { red: 0.13, green: 0.13, blue: 0.13 },
+                },
+                verticalAlignment: 'MIDDLE',
+                horizontalAlignment: 'LEFT',
+                borders: { top: borderStyle, bottom: borderStyle, left: borderStyle, right: borderStyle },
+              },
+            },
+            fields: 'userEnteredFormat(backgroundColor,textFormat,verticalAlignment,horizontalAlignment,borders)',
+          },
+        },
+        // 2. Cột A (Tx_ID): Plain Text
+        {
+          repeatCell: {
+            range: { sheetId, startRowIndex, endRowIndex, startColumnIndex: 0, endColumnIndex: 1 },
+            cell: { userEnteredFormat: { numberFormat: { type: 'TEXT' } } },
+            fields: 'userEnteredFormat.numberFormat',
+          },
+        },
+        // 3. Cột B (Date): yyyy-mm-dd, căn giữa
+        {
+          repeatCell: {
+            range: { sheetId, startRowIndex, endRowIndex, startColumnIndex: 1, endColumnIndex: 2 },
+            cell: {
+              userEnteredFormat: {
+                numberFormat: { type: 'DATE', pattern: 'yyyy-mm-dd' },
+                horizontalAlignment: 'CENTER',
+              },
+            },
+            fields: 'userEnteredFormat(numberFormat,horizontalAlignment)',
+          },
+        },
+        // 4. Cột C-D (Year, Month): Số nguyên, căn giữa
+        {
+          repeatCell: {
+            range: { sheetId, startRowIndex, endRowIndex, startColumnIndex: 2, endColumnIndex: 4 },
+            cell: {
+              userEnteredFormat: {
+                numberFormat: { type: 'NUMBER', pattern: '0' },
+                horizontalAlignment: 'CENTER',
+              },
+            },
+            fields: 'userEnteredFormat(numberFormat,horizontalAlignment)',
+          },
+        },
+        // 5. Cột E (Type): Căn giữa (giữ nguyên dropdown chip màu có sẵn)
+        {
+          repeatCell: {
+            range: { sheetId, startRowIndex, endRowIndex, startColumnIndex: 4, endColumnIndex: 5 },
+            cell: { userEnteredFormat: { horizontalAlignment: 'CENTER' } },
+            fields: 'userEnteredFormat.horizontalAlignment',
+          },
+        },
+        // 6. Cột G (Amount): Tiền VND #,##0 "₫", căn phải
+        {
+          repeatCell: {
+            range: { sheetId, startRowIndex, endRowIndex, startColumnIndex: 6, endColumnIndex: 7 },
+            cell: {
+              userEnteredFormat: {
+                numberFormat: { type: 'CURRENCY', pattern: '#,##0 "₫"' },
+                horizontalAlignment: 'RIGHT',
+              },
+            },
+            fields: 'userEnteredFormat(numberFormat,horizontalAlignment)',
+          },
+        },
+      ],
+    },
+  });
+}
+
 async function handleUndo(sheets, spreadsheetId) {
   const res = await sheets.spreadsheets.values.get({
     spreadsheetId,
@@ -147,26 +253,10 @@ async function handleUndo(sheets, spreadsheetId) {
   const lastRowIndex = rows.length; // 1-based
   const lastRow = rows[rows.length - 1];
 
-  const meta = await sheets.spreadsheets.get({ spreadsheetId });
-  const txSheet = meta.data.sheets.find((s) => s.properties.title === 'Transactions');
-  if (!txSheet) throw new Error('Không tìm thấy tab Transactions');
-
-  await sheets.spreadsheets.batchUpdate({
+  // Chỉ xóa nội dung ô để giữ nguyên toàn bộ format và dropdown của hàng
+  await sheets.spreadsheets.values.clear({
     spreadsheetId,
-    requestBody: {
-      requests: [
-        {
-          deleteDimension: {
-            range: {
-              sheetId: txSheet.properties.sheetId,
-              dimension: 'ROWS',
-              startIndex: lastRowIndex - 1,
-              endIndex: lastRowIndex,
-            },
-          },
-        },
-      ],
-    },
+    range: `Transactions!A${lastRowIndex}:J${lastRowIndex}`,
   });
 
   const rawAmount = lastRow[6];
@@ -258,13 +348,15 @@ export default async function handler(req, res) {
       ];
     });
 
-    await sheets.spreadsheets.values.append({
+    const appendRes = await sheets.spreadsheets.values.append({
       spreadsheetId,
       range: 'Transactions!A:J',
       valueInputOption: 'USER_ENTERED',
-      insertDataOption: 'INSERT_ROWS',
+      insertDataOption: 'OVERWRITE',
       requestBody: { values: rowsToAppend },
     });
+
+    await formatTransactionRows(sheets, spreadsheetId, appendRes.data.updates?.updatedRange);
 
     const lines = transactions.map((tx) => {
       const icon = tx.type === 'Cash In' ? '🟢 +' : '🔴 -';

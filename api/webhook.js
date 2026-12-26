@@ -14,6 +14,7 @@ const CATEGORIES = [
   'Lương',
   'Thưởng',
   'Đầu tư',
+  'Người yêu',
   'Khác',
 ];
 

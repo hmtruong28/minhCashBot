@@ -93,6 +93,220 @@ Quy tắc:
   return JSON.parse(response.text);
 }
 
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function parseSummaryRange(rawArg) {
+  const [currentYear, currentMonth] = getTodayVN().split('-').map(Number);
+  const arg = (rawArg || '').trim().toLowerCase();
+
+  if (!arg) {
+    return {
+      mode: 'month',
+      year: currentYear,
+      month: currentMonth,
+      label: `tháng ${String(currentMonth).padStart(2, '0')}/${currentYear}`,
+    };
+  }
+
+  const normalized = arg
+    .replace(/(?:tháng|thang)\s*/gi, 't')
+    .replace(/(?:năm|nam)\s*/gi, '')
+    .trim();
+
+  // Năm (VD: "2026", "năm 2026")
+  const yearOnly = normalized.match(/^(\d{4})$/);
+  if (yearOnly) {
+    const year = Number(yearOnly[1]);
+    if (year >= 1900 && year <= 2100) {
+      return { mode: 'year', year, month: null, label: `năm ${year}` };
+    }
+    return null;
+  }
+
+  // Tháng trong năm hiện tại (VD: "5", "05", "t5", "tháng 5")
+  const monthOnly = normalized.match(/^t?(\d{1,2})$/);
+  if (monthOnly) {
+    const month = Number(monthOnly[1]);
+    if (month >= 1 && month <= 12) {
+      return {
+        mode: 'month',
+        year: currentYear,
+        month,
+        label: `tháng ${String(month).padStart(2, '0')}/${currentYear}`,
+      };
+    }
+    return null;
+  }
+
+  // Tháng + Năm (VD: "5/2026", "05-2026", "5 2026", "tháng 5 năm 2026")
+  const monthYear = normalized.match(/^t?(\d{1,2})[/\-\s]+(\d{4})$/);
+  if (monthYear) {
+    const month = Number(monthYear[1]);
+    const year = Number(monthYear[2]);
+    if (month >= 1 && month <= 12 && year >= 1900 && year <= 2100) {
+      return {
+        mode: 'month',
+        year,
+        month,
+        label: `tháng ${String(month).padStart(2, '0')}/${year}`,
+      };
+    }
+    return null;
+  }
+
+  // Năm + Tháng (VD: "2026-05", "2026/5", "2026 05")
+  const yearMonth = normalized.match(/^(\d{4})[/\-\s]+t?(\d{1,2})$/);
+  if (yearMonth) {
+    const year = Number(yearMonth[1]);
+    const month = Number(yearMonth[2]);
+    if (month >= 1 && month <= 12 && year >= 1900 && year <= 2100) {
+      return {
+        mode: 'month',
+        year,
+        month,
+        label: `tháng ${String(month).padStart(2, '0')}/${year}`,
+      };
+    }
+    return null;
+  }
+
+  return null;
+}
+
+function extractRowYearMonth(row) {
+  const year = Number(row[2]);
+  const month = Number(row[3]);
+
+  if (Number.isInteger(year) && year >= 1900 && Number.isInteger(month) && month >= 1 && month <= 12) {
+    return { year, month };
+  }
+
+  const rawDate = row[1];
+  if (typeof rawDate === 'string') {
+    const m = rawDate.trim().match(/^(\d{4})-(\d{1,2})/);
+    if (m) {
+      return { year: Number(m[1]), month: Number(m[2]) };
+    }
+  } else if (typeof rawDate === 'number' && Number.isFinite(rawDate) && rawDate > 0) {
+    const d = new Date(Date.UTC(1899, 11, 30) + Math.floor(rawDate) * 86400000);
+    return { year: d.getUTCFullYear(), month: d.getUTCMonth() + 1 };
+  }
+
+  return null;
+}
+
+async function handleSummary(sheets, spreadsheetId, rawArg) {
+  const range = parseSummaryRange(rawArg);
+  if (!range) {
+    return [
+      '⚠️ Thời gian không hợp lệ. Thử lại với một trong các định dạng:',
+      '• <code>/summary</code> — tháng hiện tại',
+      '• <code>/summary 5</code> — tháng 5 năm nay',
+      '• <code>/summary 05/2026</code> hoặc <code>/summary 2026-05</code> — tháng cụ thể',
+      '• <code>/summary 2026</code> — cả năm 2026',
+    ].join('\n');
+  }
+
+  const res = await sheets.spreadsheets.values.get({
+    spreadsheetId,
+    range: 'Transactions!A:J',
+    valueRenderOption: 'UNFORMATTED_VALUE',
+  });
+  const rows = res.data.values || [];
+
+  const expenseByCat = new Map();
+  const incomeByCat = new Map();
+  let totalOut = 0;
+  let totalIn = 0;
+  let outCount = 0;
+  let inCount = 0;
+
+  for (let i = 1; i < rows.length; i++) {
+    const row = rows[i];
+    if (!row || row.length === 0) continue;
+
+    const ym = extractRowYearMonth(row);
+    if (!ym) continue;
+    if (ym.year !== range.year) continue;
+    if (range.mode === 'month' && ym.month !== range.month) continue;
+
+    const type = row[4];
+    const category = String(row[5] || 'Khác').trim() || 'Khác';
+    const rawAmount = row[6];
+    const amount = Number(rawAmount);
+    if (rawAmount === '' || rawAmount == null || !Number.isFinite(amount)) continue;
+
+    const absAmount = Math.abs(amount);
+    if (type === 'Cash Out') {
+      totalOut += absAmount;
+      outCount += 1;
+      const cur = expenseByCat.get(category) || { total: 0, count: 0 };
+      cur.total += absAmount;
+      cur.count += 1;
+      expenseByCat.set(category, cur);
+    } else if (type === 'Cash In') {
+      totalIn += absAmount;
+      inCount += 1;
+      const cur = incomeByCat.get(category) || { total: 0, count: 0 };
+      cur.total += absAmount;
+      cur.count += 1;
+      incomeByCat.set(category, cur);
+    }
+  }
+
+  if (outCount === 0 && inCount === 0) {
+    return `📭 Không có giao dịch nào trong <b>${range.label}</b>.`;
+  }
+
+  const net = totalIn - totalOut;
+  const netIcon = net < 0 ? '🔴' : '🟢';
+  const netSign = net < 0 ? '-' : '+';
+
+  const lines = [
+    `📊 <b>Tổng quan chi tiêu ${range.label}</b>`,
+    '',
+    `📤 Tổng chi: <b>${totalOut.toLocaleString('vi-VN')}đ</b> (${outCount} GD)`,
+    `📥 Tổng thu: <b>${totalIn.toLocaleString('vi-VN')}đ</b> (${inCount} GD)`,
+    `${netIcon} Chênh lệch: <b>${netSign}${Math.abs(net).toLocaleString('vi-VN')}đ</b>`,
+  ];
+
+  lines.push('', '📂 <b>Chi tiêu theo danh mục:</b>');
+  const sortedExpenses = [...expenseByCat.entries()].sort((a, b) => b[1].total - a[1].total);
+  if (sortedExpenses.length === 0) {
+    lines.push('• Chưa có khoản chi nào.');
+  } else {
+    for (const [cat, stats] of sortedExpenses) {
+      const pct = totalOut > 0 ? ((stats.total / totalOut) * 100).toFixed(1) : '0.0';
+      lines.push(
+        `• ${escapeHtml(cat)}: <b>${stats.total.toLocaleString('vi-VN')}đ</b> (${pct}% • ${stats.count} GD)`
+      );
+    }
+  }
+
+  const zeroExpenseCats = CATEGORIES.filter((cat) => !expenseByCat.has(cat));
+  if (zeroExpenseCats.length > 0) {
+    lines.push(`⚪ <i>Chưa phát sinh chi (0đ): ${zeroExpenseCats.map(escapeHtml).join(', ')}</i>`);
+  }
+
+  const sortedIncomes = [...incomeByCat.entries()].sort((a, b) => b[1].total - a[1].total);
+  if (sortedIncomes.length > 0) {
+    lines.push('', '💰 <b>Thu nhập theo danh mục:</b>');
+    for (const [cat, stats] of sortedIncomes) {
+      const pct = totalIn > 0 ? ((stats.total / totalIn) * 100).toFixed(1) : '0.0';
+      lines.push(
+        `• ${escapeHtml(cat)}: <b>${stats.total.toLocaleString('vi-VN')}đ</b> (${pct}% • ${stats.count} GD)`
+      );
+    }
+  }
+
+  return lines.join('\n');
+}
+
 async function handleBalance(sheets, spreadsheetId) {
   const res = await sheets.spreadsheets.values.get({
     spreadsheetId,
@@ -293,13 +507,17 @@ export default async function handler(req, res) {
   }
 
   try {
-    const cmd = text.split(/\s+/)[0].split('@')[0].toLowerCase();
+    const firstSpaceIdx = text.search(/\s/);
+    const cmdToken = firstSpaceIdx === -1 ? text : text.slice(0, firstSpaceIdx);
+    const cmd = cmdToken.split('@')[0].toLowerCase();
+    const args = firstSpaceIdx === -1 ? '' : text.slice(firstSpaceIdx).trim();
 
     if (cmd === '/start') {
       await sendTelegram(
         chatId,
         '👋 Nhắn tin chi tiêu tự nhiên (VD: <i>"sáng phở 55k momo, trưa đổ xăng 80k"</i>).\n' +
           'Gõ /balance (hoặc /sodu) để xem số tiền còn lại.\n' +
+          'Gõ /summary (hoặc /thongke) [tháng | tháng/năm | năm] để xem tổng quan chi tiêu theo danh mục (VD: <code>/summary</code>, <code>/summary 12/2026</code>, <code>/summary 2026</code>).\n' +
           'Gõ /undo để xóa dòng vừa ghi gần nhất.'
       );
       return res.status(200).json({ ok: true });
@@ -310,6 +528,12 @@ export default async function handler(req, res) {
 
     if (cmd === '/balance' || cmd === '/sodu') {
       const msg = await handleBalance(sheets, spreadsheetId);
+      await sendTelegram(chatId, msg);
+      return res.status(200).json({ ok: true });
+    }
+
+    if (cmd === '/summary' || cmd === '/thongke' || cmd === '/baocao' || cmd === '/report') {
+      const msg = await handleSummary(sheets, spreadsheetId, args);
       await sendTelegram(chatId, msg);
       return res.status(200).json({ ok: true });
     }
